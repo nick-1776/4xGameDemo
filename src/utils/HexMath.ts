@@ -39,9 +39,22 @@ export class HexLayout {
   private readonly b2 = 0.0;
   private readonly b3 = 2.0 / 3.0;
 
+  // Pre-calculated corner offsets (cached for performance)
+  private readonly cornerOffsets: Point[];
+
   constructor(size: number, origin: Point = { x: 0, y: 0 }) {
     this.size = size;
     this.origin = origin;
+
+    // Pre-calculate corner offsets for pointy-top hexes
+    this.cornerOffsets = new Array(6);
+    for (let i = 0; i < 6; i++) {
+      const angle = (Math.PI / 3) * i - Math.PI / 6; // -30 degrees offset for pointy-top
+      this.cornerOffsets[i] = {
+        x: size * Math.cos(angle),
+        y: size * Math.sin(angle),
+      };
+    }
   }
 
   /**
@@ -92,14 +105,14 @@ export class HexLayout {
    */
   getCorners(hex: HexCoord): Point[] {
     const center = this.hexToPixel(hex);
-    const corners: Point[] = [];
+    const corners: Point[] = new Array(6);
 
+    // Use pre-calculated corner offsets for performance
     for (let i = 0; i < 6; i++) {
-      const angle = (Math.PI / 3) * i - Math.PI / 6; // -30 degrees offset for pointy-top
-      corners.push({
-        x: center.x + this.size * Math.cos(angle),
-        y: center.y + this.size * Math.sin(angle),
-      });
+      corners[i] = {
+        x: center.x + this.cornerOffsets[i].x,
+        y: center.y + this.cornerOffsets[i].y,
+      };
     }
 
     return corners;

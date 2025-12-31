@@ -6,12 +6,13 @@ import { Camera } from './Camera';
 import { Tile } from '../core/Tile';
 
 /**
- * Renders the game map using PixiJS with dynamic tile rendering.
+ * Renders the game map using PixiJS with optimized dynamic tile rendering.
  *
- * Strategy:
- * - Render only visible tiles each frame
- * - For horizontal wrapping: calculate how many "map widths" away each wrap instance should be
- * - Only re-render when camera position changes significantly
+ * Optimizations:
+ * - Cache tile world positions (avoid recalculating every frame)
+ * - Pool Graphics objects for reuse (avoid GC pressure)
+ * - Only re-render when camera moves significantly
+ * - Early-exit visibility checks
  */
 export class MapRenderer {
   private app: Application;
@@ -25,6 +26,13 @@ export class MapRenderer {
   // Map dimensions in world coordinates
   private mapWorldWidth: number = 0;
   private mapWorldHeight: number = 0;
+
+  // Cache tile world positions to avoid recalculating
+  private tilePositionCache: Map<Tile, { x: number; y: number }> = new Map();
+
+  // Pool of reusable Graphics objects
+  private graphicsPool: Graphics[] = [];
+  private activeGraphics: Graphics[] = [];
 
   // Track last render position to avoid re-rendering when not needed
   private lastRenderCameraX: number = 0;
@@ -54,6 +62,9 @@ export class MapRenderer {
 
     // Calculate map bounds
     this.calculateMapBounds(map);
+
+    // Pre-cache all tile positions
+    this.cacheTilePositions(map);
 
     // Inform camera of map bounds
     this.camera.setMapBounds(this.mapWorldWidth, this.mapWorldHeight);
@@ -96,39 +107,78 @@ export class MapRenderer {
   }
 
   /**
+   * Pre-calculate and cache all tile world positions
+   */
+  private cacheTilePositions(map: GameMap): void {
+    this.tilePositionCache.clear();
+    for (const tile of map.getAllTiles()) {
+      const pos = this.hexLayout.hexToPixel(tile.coord);
+      this.tilePositionCache.set(tile, pos);
+    }
+  }
+
+  /**
+   * Get a Graphics object from the pool or create a new one
+   */
+  private getGraphics(): Graphics {
+    let graphics = this.graphicsPool.pop();
+    if (!graphics) {
+      graphics = new Graphics();
+    }
+    graphics.clear();
+    this.activeGraphics.push(graphics);
+    return graphics;
+  }
+
+  /**
+   * Return all active graphics to the pool
+   */
+  private recycleGraphics(): void {
+    for (const graphics of this.activeGraphics) {
+      graphics.clear();
+      this.graphicsPool.push(graphics);
+    }
+    this.activeGraphics.length = 0;
+  }
+
+  /**
    * Render only the tiles visible in the current viewport
    */
   private renderVisibleTiles(): void {
     if (!this.map) return;
 
-    // Clear existing graphics
+    // Remove all graphics from container but keep them in pool
     this.container.removeChildren();
+    this.recycleGraphics();
 
     // Get viewport bounds in world space
     const viewportBounds = this.getViewportBounds();
 
+    // Early exit: calculate padding once
+    const padding = this.hexLayout.size * 2;
+
     // Calculate which "wrap instances" of the map we need to render
-    // For horizontal wrapping: determine the range of map copies needed
-    const scaledMapWidth = this.mapWorldWidth * this.camera.scale;
-
-    // Find the leftmost wrap instance that could be visible
-    const leftmostWrapIndex = Math.floor((viewportBounds.minX) / this.mapWorldWidth);
-
-    // Find the rightmost wrap instance that could be visible
-    const rightmostWrapIndex = Math.ceil((viewportBounds.maxX) / this.mapWorldWidth);
+    const leftmostWrapIndex = Math.floor(viewportBounds.minX / this.mapWorldWidth);
+    const rightmostWrapIndex = Math.ceil(viewportBounds.maxX / this.mapWorldWidth);
 
     // Render tiles for each wrap instance
     for (let wrapIndex = leftmostWrapIndex; wrapIndex <= rightmostWrapIndex; wrapIndex++) {
       const xOffset = wrapIndex * this.mapWorldWidth;
 
-      // Render all tiles at this wrap position
+      // Iterate through all tiles
       for (const tile of this.map.getAllTiles()) {
-        const tileWorldPos = this.hexLayout.hexToPixel(tile.coord);
-        const wrappedX = tileWorldPos.x + xOffset;
+        // Get cached position
+        const tilePos = this.tilePositionCache.get(tile)!;
+        const wrappedX = tilePos.x + xOffset;
 
-        // Check if this wrapped tile is visible
-        if (this.isTileVisible(wrappedX, tileWorldPos.y, viewportBounds)) {
-          this.renderTileAt(tile, wrappedX, tileWorldPos.y);
+        // Fast visibility check with inlined padding
+        if (
+          wrappedX + padding >= viewportBounds.minX &&
+          wrappedX - padding <= viewportBounds.maxX &&
+          tilePos.y + padding >= viewportBounds.minY &&
+          tilePos.y - padding <= viewportBounds.maxY
+        ) {
+          this.renderTileAt(tile, wrappedX, tilePos.y);
         }
       }
     }
@@ -143,62 +193,48 @@ export class MapRenderer {
    * Get viewport bounds in world coordinates
    */
   private getViewportBounds(): { minX: number; maxX: number; minY: number; maxY: number } {
-    // Top-left corner of viewport in world space
-    const topLeft = this.camera.screenToWorld(0, 0);
+    // Inline calculations to avoid function call overhead
+    const scale = this.camera.scale;
+    const invScale = 1 / scale;
 
-    // Bottom-right corner of viewport in world space
-    const bottomRight = this.camera.screenToWorld(this.app.screen.width, this.app.screen.height);
+    const minX = -this.camera.x * invScale;
+    const minY = -this.camera.y * invScale;
+    const maxX = (this.app.screen.width - this.camera.x) * invScale;
+    const maxY = (this.app.screen.height - this.camera.y) * invScale;
 
-    return {
-      minX: topLeft.x,
-      maxX: bottomRight.x,
-      minY: topLeft.y,
-      maxY: bottomRight.y,
-    };
-  }
-
-  /**
-   * Check if a tile at the given world position is visible in viewport
-   */
-  private isTileVisible(
-    worldX: number,
-    worldY: number,
-    bounds: { minX: number; maxX: number; minY: number; maxY: number }
-  ): boolean {
-    // Add padding for hex size to catch tiles partially visible
-    const padding = this.hexLayout.size * 2;
-
-    return (
-      worldX + padding >= bounds.minX &&
-      worldX - padding <= bounds.maxX &&
-      worldY + padding >= bounds.minY &&
-      worldY - padding <= bounds.maxY
-    );
+    return { minX, maxX, minY, maxY };
   }
 
   /**
    * Render a single tile at a specific world position
    */
   private renderTileAt(tile: Tile, worldX: number, worldY: number): void {
-    const graphics = new Graphics();
+    const graphics = this.getGraphics();
     const config = TERRAIN_CONFIGS[tile.terrain];
 
-    // Get hex corners at original position
+    // Get hex corners at original position (from cache to avoid recalculation)
     const corners = this.hexLayout.getCorners(tile.coord);
 
-    // Calculate offset to wrapped position
-    const basePos = this.hexLayout.hexToPixel(tile.coord);
-    const offset = { x: worldX - basePos.x, y: worldY - basePos.y };
+    // Get cached base position
+    const basePos = this.tilePositionCache.get(tile)!;
 
-    // Apply offset to corners
-    const wrappedCorners = corners.map(c => ({ x: c.x + offset.x, y: c.y + offset.y }));
+    // Calculate offset
+    const offsetX = worldX - basePos.x;
+    const offsetY = worldY - basePos.y;
+
+    // Build corner array directly (avoid intermediate array allocation)
+    const cornerPoints: number[] = new Array(12); // 6 corners * 2 coords
+    for (let i = 0; i < 6; i++) {
+      cornerPoints[i * 2] = corners[i].x + offsetX;
+      cornerPoints[i * 2 + 1] = corners[i].y + offsetY;
+    }
 
     // Draw hex polygon
-    graphics.poly(wrappedCorners.flatMap(c => [c.x, c.y]));
+    graphics.poly(cornerPoints);
     graphics.fill({ color: config.color });
 
     // Draw border
-    graphics.poly(wrappedCorners.flatMap(c => [c.x, c.y]));
+    graphics.poly(cornerPoints);
     graphics.stroke({ color: 0x000000, width: 1, alpha: 0.3 });
 
     this.container.addChild(graphics);
@@ -313,5 +349,8 @@ export class MapRenderer {
   destroy(): void {
     this.container.removeChildren();
     this.app.stage.removeChild(this.container);
+    this.tilePositionCache.clear();
+    this.graphicsPool.length = 0;
+    this.activeGraphics.length = 0;
   }
 }
